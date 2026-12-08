@@ -1,6 +1,8 @@
 ## dnsd
 
-A small DNS server for your own machines. List names and IPs in a file in the `/etc/hosts`
+<img src="logo.svg" width="96" alt="dnsd logo">
+
+Small DNS server for your own machines. List names and IPs in a file in the `/etc/hosts`
 format: dnsd answers them, and their reverse lookups, and forwards every other name to public
 resolvers, so it can be a network's only DNS server.
 
