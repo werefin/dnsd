@@ -5,14 +5,18 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -57,7 +61,8 @@ func start(t *testing.T, recs, upstream, zones, allow string, webIP ...netip.Add
 	return s, pc.LocalAddr().String()
 }
 
-func ask(t *testing.T, addr, name string, qtype dnsmessage.Type, udp, edns bool) dnsmessage.Message {
+// query builds a question with ID 0xbeef, with EDNS if asked
+func query(t *testing.T, name string, qtype dnsmessage.Type, edns bool) []byte {
 	t.Helper()
 	m := dnsmessage.Message{
 		Header:    dnsmessage.Header{ID: 0xbeef, RecursionDesired: true},
@@ -72,7 +77,12 @@ func ask(t *testing.T, addr, name string, qtype dnsmessage.Type, udp, edns bool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := exchange(addr, req, udp)
+	return req
+}
+
+func ask(t *testing.T, addr, name string, qtype dnsmessage.Type, udp, edns bool) dnsmessage.Message {
+	t.Helper()
+	out, err := exchange(addr, query(t, name, qtype, edns), udp)
 	if err != nil {
 		t.Fatalf("%s %s: %v", qtype, name, err)
 	}
@@ -236,20 +246,22 @@ func TestReloadKeepsLastGoodRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	go s.watch(path)
-	waitFor := func(name string, want bool) {
-		t.Helper()
-		for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-			if _, ok := s.records.Load().find(name); ok == want {
-				return
-			}
-		}
-		t.Fatalf("after editing the file, %s known = %v, want %v", name, !want, want)
-	}
 	os.WriteFile(path, []byte("10.0.0.1 a.internal\n10.0.0.2 b.internal\n"), 0o644)
-	waitFor("b.internal.", true)
-	os.WriteFile(path, []byte("this is not valid\n"), 0o644) // a broken edit…
+	waitFor(t, s, "b.internal.", true)
+	os.WriteFile(path, []byte("this is not valid\n"), 0o644) // a broken edit
 	time.Sleep(3 * time.Second)
-	waitFor("b.internal.", true) // leaves the previous records in place
+	waitFor(t, s, "b.internal.", true) // still the previous records
+}
+
+// waitFor waits up to 6 seconds for the records to know name (or not)
+func waitFor(t *testing.T, s *server, name string, want bool) {
+	t.Helper()
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if _, ok := s.records.Load().find(name); ok == want {
+			return
+		}
+	}
+	t.Fatalf("after editing the file, %s known = %v, want %v", name, !want, want)
 }
 
 func TestParseErrors(t *testing.T) {
@@ -374,4 +386,266 @@ func TestWebAppsNeedHTTP(t *testing.T) {
 	if err := s.load(path); err == nil || !strings.Contains(err.Error(), "-http") {
 		t.Errorf("loading web apps without -http: %v, want an error that names -http", err)
 	}
+}
+
+// Bad flag values are refused at startup; good ones are normalized
+func TestServerFlags(t *testing.T) {
+	for _, bad := range [][3]string{
+		{"dns.google", "", defaultAllow}, // upstream must be an IP address, not a name
+		{"", "bad..zone", defaultAllow},
+		{"", "", "10.0.0.0/33"},
+		{"", "", "not-a-network"},
+	} {
+		if _, err := newServer(bad[0], bad[1], bad[2], 60, false); err == nil {
+			t.Errorf("newServer(%q, %q, %q) accepted invalid flags", bad[0], bad[1], bad[2])
+		}
+	}
+	s, err := newServer("192.0.2.1, 192.0.2.2:5353", "internal,lab.internal", "192.0.2.10,10.0.0.0/8", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"192.0.2.1:53", "192.0.2.2:5353"}; !slices.Equal(s.upstream, want) {
+		t.Errorf("upstream = %v, want %v: port 53 added when missing", s.upstream, want)
+	}
+	if want := []string{"lab.internal.", "internal."}; !slices.Equal(s.zones, want) {
+		t.Errorf("zones = %v, want %v: longest first", s.zones, want)
+	}
+	for ip, want := range map[string]bool{"192.0.2.10": true, "192.0.2.11": false, "10.9.8.7": true} {
+		if got := s.allowed(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("allowed(%s) = %v, want %v", ip, got, want)
+		}
+	}
+}
+
+func TestNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"DB.Internal":     "db.internal.",
+		"db.internal.":    "db.internal.",
+		"_srv.internal":   "_srv.internal.",
+		"*.apps.internal": "*.apps.internal.",
+	} {
+		if got, err := canonical(in, true); err != nil || got != want {
+			t.Errorf("canonical(%q) = %q, %v, want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", ".", "*", "a..b", "-a.internal", "a-.internal", "a b.internal", "ä.internal",
+		strings.Repeat("a", 64) + ".internal",  // a label is at most 63 characters
+		strings.Repeat("a.", 121) + "internal", // a name is at most 240 here
+	} {
+		if _, err := canonical(bad, true); err == nil {
+			t.Errorf("canonical(%q) accepted an invalid name", bad)
+		}
+	}
+	if _, err := canonical("*.apps.internal", false); err == nil {
+		t.Error("canonical accepted a wildcard where none is allowed")
+	}
+}
+
+func TestReverseNames(t *testing.T) {
+	for name, want := range map[string]string{
+		"1.0.0.10.in-addr.arpa.": "10.0.0.1",
+		"0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa.": "fd00::10",
+	} {
+		if ip, ok := reverseName(name); !ok || ip.String() != want {
+			t.Errorf("reverseName(%q) = %s, %v, want %s", name, ip, ok, want)
+		}
+	}
+	for _, bad := range []string{"0.0.10.in-addr.arpa.", "256.0.0.10.in-addr.arpa.", "x.0.0.10.in-addr.arpa.",
+		"1.0.d.f.ip6.arpa.", strings.Repeat("g.", 32) + "ip6.arpa.", strings.Repeat("00.", 32) + "ip6.arpa.", "db.internal."} {
+		if ip, ok := reverseName(bad); ok {
+			t.Errorf("reverseName(%q) = %s, want no address", bad, ip)
+		}
+	}
+}
+
+func TestQueryKinds(t *testing.T) {
+	s, addr := start(t, testRecords, "", "internal", defaultAllow)
+	if got := strings.Join(values(ask(t, addr, "db.internal.", dnsmessage.TypeALL, true, false)), ","); got != "10.0.0.10,fd00::10" {
+		t.Errorf("ANY db.internal = %s, want every address of the name", got)
+	}
+	if resp := ask(t, addr, "10.0.0.10.in-addr.arpa.", dnsmessage.TypeA, true, false); resp.RCode != dnsmessage.RCodeSuccess || len(resp.Answers) != 0 {
+		t.Errorf("A for an existing reverse name = %s %v, want an empty NOERROR", resp.RCode, values(resp))
+	}
+	if got := values(ask(t, addr, "20.0.0.10.in-addr.arpa.", dnsmessage.TypePTR, true, false)); len(got) != 0 {
+		t.Errorf("PTR for an address listed only as a wildcard = %v, want none", got)
+	}
+
+	hasOPT := func(m dnsmessage.Message) bool {
+		return slices.ContainsFunc(m.Additionals, func(r dnsmessage.Resource) bool { return r.Header.Type == dnsmessage.TypeOPT })
+	}
+	if !hasOPT(ask(t, addr, "db.internal.", dnsmessage.TypeA, true, true)) {
+		t.Error("EDNS query answered without EDNS")
+	}
+	if hasOPT(ask(t, addr, "db.internal.", dnsmessage.TypeA, true, false)) {
+		t.Error("plain query answered with EDNS")
+	}
+
+	from := netip.MustParseAddr("127.0.0.1")
+	q := dnsmessage.Question{Name: dnsmessage.MustNewName("db.internal."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+	chaos := q
+	chaos.Class = dnsmessage.ClassCHAOS
+	for _, m := range []dnsmessage.Message{
+		{Header: dnsmessage.Header{ID: 1, OpCode: 2}, Questions: []dnsmessage.Question{q}}, // a STATUS query
+		{Header: dnsmessage.Header{ID: 2}, Questions: []dnsmessage.Question{chaos}},
+	} {
+		req, _ := m.Pack()
+		var resp dnsmessage.Message
+		if err := resp.Unpack(s.handle(req, from, true)); err != nil || resp.RCode != dnsmessage.RCodeNotImplemented {
+			t.Errorf("opcode %d class %s = %s %v, want NOTIMP", m.OpCode, m.Questions[0].Class, resp.RCode, err)
+		}
+	}
+	reply, _ := (&dnsmessage.Message{Header: dnsmessage.Header{ID: 3, Response: true}, Questions: []dnsmessage.Question{q}}).Pack()
+	if out := s.handle(reply, from, true); out != nil {
+		t.Error("answered a packet that is itself a response: two servers could loop")
+	}
+}
+
+// reply from upstream with another query's ID is ignored, so off-path forgeries don't get through
+func TestUpstreamForgedReply(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		n, client, err := pc.ReadFrom(buf)
+		var q dnsmessage.Message
+		if err != nil || q.Unpack(buf[:n]) != nil {
+			return
+		}
+		reply := func(id uint16, ip [4]byte) {
+			a := dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: q.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: ip},
+			}
+			out, _ := (&dnsmessage.Message{Header: dnsmessage.Header{ID: id, Response: true}, Questions: q.Questions, Answers: []dnsmessage.Resource{a}}).Pack()
+			pc.WriteTo(out, client)
+		}
+		reply(q.ID+1, [4]byte{192, 0, 2, 66}) // a forgery arrives first
+		reply(q.ID, [4]byte{192, 0, 2, 1})
+	}()
+	_, addr := start(t, testRecords, pc.LocalAddr().String(), "internal", defaultAllow)
+	if got := values(ask(t, addr, "ext.example.", dnsmessage.TypeA, true, false)); !slices.Equal(got, []string{"192.0.2.1"}) {
+		t.Errorf("forwarded answer = %v, want [192.0.2.1], not the forgery", got)
+	}
+}
+
+// deleted records file keeps the last records in service, and its return is picked up
+func TestReloadAfterDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	os.WriteFile(path, []byte("10.0.0.1 a.internal\n"), 0o644)
+	s, err := newServer("", "", defaultAllow, 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.load(path); err != nil {
+		t.Fatal(err)
+	}
+	go s.watch(path)
+	os.Remove(path)
+	time.Sleep(3 * time.Second)
+	if _, ok := s.records.Load().find("a.internal."); !ok {
+		t.Fatal("records lost when the file was deleted")
+	}
+	os.WriteFile(path, []byte("10.0.0.2 b.internal\n"), 0o644)
+	waitFor(t, s, "b.internal.", true)
+}
+
+// SIGHUP reloads at once, even an edit that left the file's time and size unchanged
+func TestReloadOnSIGHUP(t *testing.T) {
+	guard := make(chan os.Signal, 1) // keeps SIGHUP from stopping the test binary
+	signal.Notify(guard, syscall.SIGHUP)
+	defer signal.Stop(guard)
+
+	path := filepath.Join(t.TempDir(), "hosts")
+	os.WriteFile(path, []byte("10.0.0.1 a.internal\n"), 0o644)
+	s, err := newServer("", "", defaultAllow, 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.load(path); err != nil {
+		t.Fatal(err)
+	}
+	go s.watch(path)
+	time.Sleep(300 * time.Millisecond) // let watch subscribe to SIGHUP
+
+	fi, _ := os.Stat(path)
+	os.WriteFile(path, []byte("10.0.0.2 a.internal\n"), 0o644) // same size
+	os.Chtimes(path, fi.ModTime(), fi.ModTime())               // and same time: polling can't see it
+	syscall.Kill(os.Getpid(), syscall.SIGHUP)
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if slices.Equal(s.records.Load().addrs["a.internal."], []netip.Addr{netip.MustParseAddr("10.0.0.2")}) {
+			return
+		}
+	}
+	t.Fatal("SIGHUP did not reload the records")
+}
+
+// -log writes one line per query
+func TestQueryLog(t *testing.T) {
+	var buf syncBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	s, err := newServer("", "internal", defaultAllow, 60, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := parseRecords(strings.NewReader(testRecords))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.records.Store(rs)
+	from := netip.MustParseAddr("127.0.0.1")
+	s.handle(query(t, "db.internal.", dnsmessage.TypeA, false), from, true)
+	s.handle(query(t, "nope.internal.", dnsmessage.TypeA, false), from, true)
+	for _, want := range []string{
+		"[INFO] DNS [REQ] 127.0.0.1 A db.internal. --> Success, 1 answers (local)",
+		"[INFO] DNS [REQ] 127.0.0.1 A nope.internal. --> NameError, 0 answers (local)",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("log is missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
+// web app gets the whole request: method, body, and who asked
+func TestWebAppRequest(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %s %s|%s|%s", r.Method, r.URL.Path, body, r.Header.Get("X-Forwarded-For"), r.Header.Get("X-Forwarded-Proto"))
+	}))
+	defer app.Close()
+	s, _ := start(t, app.URL+" shop.internal\n", "", "internal", defaultAllow, netip.MustParseAddr("10.0.0.2"))
+	web := httptest.NewServer(s)
+	defer web.Close()
+	req, _ := http.NewRequest("POST", web.URL+"/order", strings.NewReader("two coffees"))
+	req.Host = "shop.internal"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if want := "POST /order two coffees|127.0.0.1|http"; string(body) != want {
+		t.Errorf("app saw %q, want %q", body, want)
+	}
+}
+
+// syncBuffer collects output written from several goroutines
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *syncBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *syncBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
 }

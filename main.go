@@ -1,7 +1,6 @@
 // Command dnsd is a small DNS server for your own machines
-// it answers the names you list in a hosts-style file (and the reverse, IP --> name)
-// reloads that file as soon as it changes, and forwards every
-// other question to upstream resolvers
+// it answers the names you list in a hosts-style file (and reverse, IP --> name)
+// reloads that file as soon as it changes, and forwards every other question to upstream resolvers
 package main
 
 import (
