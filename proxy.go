@@ -51,7 +51,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
-				return // the browser went away: nothing to tell anyone
+				return // browser went away: nothing to tell anyone
 			}
 			log.Printf("[ERROR] WEB failed to reach %s for %s: %v", target, host, err)
 			http.Error(w, fmt.Sprintf("%s is set up, but its app at %s is not answering", host, target), http.StatusBadGateway)

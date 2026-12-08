@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// records is one loaded snapshot of the records file. It is never modified
+// records is one loaded snapshot of the records file; it is never modified
 // after loading: a reload builds a new snapshot and swaps it in atomically
 type records struct {
 	addrs  map[string][]netip.Addr // lower-case FQDN ("db.internal.") --> its addresses
@@ -23,12 +23,7 @@ type records struct {
 	stamp  string                  // modification time and size of the file version loaded
 }
 
-// parseRecords reads the familiar /etc/hosts format, plus wildcards and web apps:
-//
-//	10.0.0.10              db.internal  postgres.internal   # comments are fine
-//	fd00::10               db.internal
-//	10.0.0.20              *.apps.internal
-//	http://127.0.0.1:8081  shop.internal    # a web app, served through dnsd -http
+// parseRecords reads the familiar /etc/hosts format, plus wildcards and web apps
 func parseRecords(r io.Reader) (*records, error) {
 	rs := &records{addrs: map[string][]netip.Addr{}, apps: map[string]*url.URL{}, names: map[netip.Addr]string{},
 		parent: map[string]bool{}, serial: uint32(time.Now().Unix())}
@@ -105,7 +100,7 @@ func canonical(name string, wildcardOK bool) (string, error) {
 	return n + ".", nil
 }
 
-// find returns the entry of the records file that answers for name: the name
+// find returns the entry of the records file that answers for name: name
 // itself, or else the closest wildcard above it ("*.b.c." before "*.c.")
 func (rs *records) find(name string) (string, bool) {
 	listed := func(key string) bool { _, ok := rs.addrs[key]; return ok || rs.apps[key] != nil }

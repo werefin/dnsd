@@ -1,18 +1,4 @@
-# dnsd records: an IP address followed by one or more names
-# The first name on a line is what reverse lookups (IP --> name) return
-# Edit freely: dnsd reloads this file within ~2 seconds of a change,
-# and keeps serving the previous version if an edit has a mistake
-
-10.0.0.10   db.internal        postgres.internal
-10.0.0.11   api.internal
-10.0.0.12   cache.internal     redis.internal
-fd00::10    db.internal
-
-# Wildcards answer for any name below them, such as shop.apps.internal or a.b.apps.internal
-10.0.0.20   *.apps.internal
-
-# Web apps: a web address instead of an IP (needs dnsd -http). The names
-# point to this server, and dnsd passes their requests on to the app:
-# http://grafana.internal in a browser opens the app on port 3000
-http://127.0.0.1:3000   grafana.internal
-http://127.0.0.1:8081   shop.internal
+# IP          names
+10.0.0.10     db.internal  postgres.internal
+fd00::10      db.internal
+10.0.0.20     *.apps.internal

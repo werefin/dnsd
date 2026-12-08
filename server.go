@@ -103,7 +103,7 @@ func (s *server) handle(req []byte, from netip.Addr, udp bool) []byte {
 		if name == zone && (q.Type == dnsmessage.TypeSOA || q.Type == dnsmessage.TypeALL) {
 			resp.Answers = append(resp.Answers, s.soa(zone))
 		} else if len(answers) == 0 && zone != "" {
-			resp.Authorities = []dnsmessage.Resource{s.soa(zone)} // NODATA: the name exists, not this type
+			resp.Authorities = []dnsmessage.Resource{s.soa(zone)} // NODATA: name exists, not this type
 		}
 	case zone != "":
 		resp.Authoritative, resp.RCode = true, dnsmessage.RCodeNameError
@@ -143,7 +143,7 @@ func (s *server) handle(req []byte, from netip.Addr, udp bool) []byte {
 	return out
 }
 
-// answer looks a name up in the records. known reports whether the name
+// answer looks a name up in the records; known reports whether the name
 // exists here at all: it can exist without records of the asked type
 func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rrs []dnsmessage.Resource, known bool) {
 	rs := s.records.Load()
@@ -169,7 +169,7 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 	}
 	if len(addrs) > 1 {
 		// This server, listed once per network (LAN, VPN...): give the client only the
-		// address it reaches us on, the one it can use. Addresses of the other family stay
+		// address it reaches us on, the one it can use; addresses of the other family stay
 		if own := facing(from); slices.Contains(addrs, own) {
 			addrs = slices.DeleteFunc(slices.Clone(addrs), func(a netip.Addr) bool { return a.Is4() == own.Is4() && a != own })
 		}
@@ -186,8 +186,8 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 	return rrs, true
 }
 
-// facing returns this server's own address on the way to client: the source
-// address the kernel picks to reach it. Nothing is sent
+// facing returns this server's own address on the way to client: source
+// address the kernel picks to reach it; nothing is sent
 func facing(client netip.Addr) netip.Addr {
 	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 53)))
 	if err != nil {
@@ -246,7 +246,7 @@ func (s *server) forward(req []byte, udp bool) ([]byte, error) {
 	return nil, err
 }
 
-// exchange sends one query to a DNS server and waits for its answer. The query
+// exchange sends one query to a DNS server and waits for its answer; query
 // goes out under a fresh random ID, so off-path attackers can't guess it
 func exchange(server string, req []byte, udp bool) ([]byte, error) {
 	network := map[bool]string{true: "udp", false: "tcp"}[udp]
@@ -306,7 +306,7 @@ func (s *server) serveUDP(pc net.PacketConn) {
 		select {
 		case s.udpSlots <- struct{}{}:
 		default:
-			continue // overloaded: drop it, the client will retry
+			continue // overloaded: drop it, clients retry
 		}
 		req, from := slices.Clone(buf[:n]), addr.(*net.UDPAddr).AddrPort().Addr().Unmap()
 		go func() {
@@ -383,11 +383,11 @@ func (s *server) load(path string) error {
 }
 
 // watch reloads the records when the file changes or on SIGHUP. A broken edit
-// never takes the server down: the last good records keep being served
+// never takes the server down: last good records keep being served
 func (s *server) watch(path string) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
-	last := s.records.Load().stamp // the version actually loaded, so no edit slips through
+	last := s.records.Load().stamp // version actually loaded, so no edit slips through
 	for {
 		select {
 		case <-hup:

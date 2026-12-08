@@ -295,7 +295,7 @@ func TestWebApps(t *testing.T) {
 		}
 	}
 	if got := values(ask(t, addr, "shop.internal.", dnsmessage.TypeAAAA, true, false)); len(got) != 0 {
-		t.Errorf("AAAA shop.internal = %v, want none: the web address is IPv4 only", got)
+		t.Errorf("AAAA shop.internal = %v, want none: web address is IPv4 only", got)
 	}
 
 	web := httptest.NewServer(s)
@@ -344,7 +344,7 @@ func fetch(t *testing.T, url, host string) (int, string) {
 }
 
 // A server listed once per network gives each client the address it reaches the server on
-// The test client is on loopback, so 127.0.0.1 is the one it can reach
+// Test client is on loopback, so 127.0.0.1 is the one it can reach
 func TestAddressPerNetwork(t *testing.T) {
 	recs := "192.0.2.7 lab.internal\n127.0.0.1 lab.internal\nfd00::7 lab.internal\n" +
 		"192.0.2.8 other.internal\n192.0.2.9 other.internal\n"
@@ -355,7 +355,7 @@ func TestAddressPerNetwork(t *testing.T) {
 		want  string
 	}{
 		{"lab.internal.", dnsmessage.TypeA, "127.0.0.1"},
-		{"lab.internal.", dnsmessage.TypeAAAA, "fd00::7"},            // the other family is untouched
+		{"lab.internal.", dnsmessage.TypeAAAA, "fd00::7"},            // other family is untouched
 		{"other.internal.", dnsmessage.TypeA, "192.0.2.8,192.0.2.9"}, // not this server: all of them
 	} {
 		if got := strings.Join(values(ask(t, addr, tt.name, tt.qtype, true, false)), ","); got != tt.want {
