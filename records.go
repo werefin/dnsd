@@ -25,8 +25,13 @@ type records struct {
 
 // parseRecords reads the familiar /etc/hosts format, plus wildcards and web apps
 func parseRecords(r io.Reader) (*records, error) {
-	rs := &records{addrs: map[string][]netip.Addr{}, apps: map[string]*url.URL{}, names: map[netip.Addr]string{},
-		parent: map[string]bool{}, serial: uint32(time.Now().Unix())}
+	rs := &records{
+		addrs:  map[string][]netip.Addr{},
+		apps:   map[string]*url.URL{},
+		names:  map[netip.Addr]string{},
+		parent: map[string]bool{},
+		serial: uint32(time.Now().Unix()),
+	}
 	sc := bufio.NewScanner(r)
 	for line := 1; sc.Scan(); line++ {
 		text, _, _ := strings.Cut(sc.Text(), "#")
@@ -34,51 +39,77 @@ func parseRecords(r io.Reader) (*records, error) {
 		if len(fields) == 0 {
 			continue
 		}
-		var (
-			ip  netip.Addr
-			app *url.URL
-			err error
-		)
-		if strings.Contains(fields[0], "://") {
-			u, err := url.Parse(fields[0])
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
-				return nil, fmt.Errorf("line %d: %q is not a web address such as http://127.0.0.1:8080", line, fields[0])
-			}
-			app = u
-		} else if ip, err = netip.ParseAddr(fields[0]); err != nil || ip.Zone() != "" {
-			return nil, fmt.Errorf("line %d: %q is not an IP address, nor a web address such as http://127.0.0.1:8080", line, fields[0])
+		ip, app, err := parseTarget(fields[0])
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", line, err)
 		}
 		if len(fields) == 1 {
 			return nil, fmt.Errorf("line %d: no names given for %s", line, fields[0])
 		}
-		ip = ip.Unmap()
 		for _, field := range fields[1:] {
 			name, err := canonical(field, true)
+			if err == nil {
+				err = rs.add(name, ip, app)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", line, err)
-			}
-			for p := name; strings.Count(p, ".") > 1; {
-				_, p, _ = strings.Cut(p, ".")
-				rs.parent[p] = true
-			}
-			switch _, isHost := rs.addrs[name]; {
-			case isHost && app != nil, rs.apps[name] != nil && app == nil:
-				return nil, fmt.Errorf("line %d: %s is listed both with an IP address and with a web address", line, field)
-			case rs.apps[name] != nil && rs.apps[name].String() != app.String():
-				return nil, fmt.Errorf("line %d: %s is already the app at %s", line, field, rs.apps[name])
-			case app != nil:
-				rs.apps[name] = app
-				continue
-			}
-			if !slices.Contains(rs.addrs[name], ip) {
-				rs.addrs[name] = append(rs.addrs[name], ip)
-			}
-			if _, taken := rs.names[ip]; !taken && !strings.HasPrefix(name, "*.") {
-				rs.names[ip] = name
 			}
 		}
 	}
 	return rs, sc.Err()
+}
+
+// parseTarget reads the first field of a line: an IP address, or the web address of an app
+func parseTarget(field string) (netip.Addr, *url.URL, error) {
+	if !strings.Contains(field, "://") {
+		ip, err := netip.ParseAddr(field)
+		if err != nil || ip.Zone() != "" {
+			err := fmt.Errorf("%q is not an IP address, nor a web address such as http://127.0.0.1:8080", field)
+			return netip.Addr{}, nil, err
+		}
+		return ip.Unmap(), nil, nil
+	}
+	u, err := url.Parse(field)
+	web := err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+	if !web || u.RawQuery != "" || u.Fragment != "" {
+		return netip.Addr{}, nil, fmt.Errorf("%q is not a web address such as http://127.0.0.1:8080", field)
+	}
+	return netip.Addr{}, u, nil
+}
+
+// add records one name of a line, at ip or as the web app at app;
+// a name is either an address or an app, never both
+func (rs *records) add(name string, ip netip.Addr, app *url.URL) error {
+	shown := strings.TrimSuffix(name, ".")
+	_, isAddr := rs.addrs[name]
+	prev := rs.apps[name]
+	switch {
+	case (app != nil && isAddr) || (app == nil && prev != nil):
+		return fmt.Errorf("%s is listed both with an IP address and with a web address", shown)
+	case app != nil && prev != nil && prev.String() != app.String():
+		return fmt.Errorf("%s is already the app at %s", shown, prev)
+	}
+	rs.markParents(name)
+	if app != nil {
+		rs.apps[name] = app
+		return nil
+	}
+	if !slices.Contains(rs.addrs[name], ip) {
+		rs.addrs[name] = append(rs.addrs[name], ip)
+	}
+	if _, taken := rs.names[ip]; !taken && !strings.HasPrefix(name, "*.") {
+		rs.names[ip] = name // first name listed for an address answers its reverse lookups
+	}
+	return nil
+}
+
+// markParents notes the names above name ("b.c." and "c." for "a.b.c."), which
+// exist even without records of their own
+func (rs *records) markParents(name string) {
+	for p := name; strings.Count(p, ".") > 1; {
+		_, p, _ = strings.Cut(p, ".")
+		rs.parent[p] = true
+	}
 }
 
 // canonical validates a domain name and returns it lower-cased with a trailing dot
@@ -103,7 +134,10 @@ func canonical(name string, wildcardOK bool) (string, error) {
 // find returns the entry of the records file that answers for name: name
 // itself, or else the closest wildcard above it ("*.b.c." before "*.c.")
 func (rs *records) find(name string) (string, bool) {
-	listed := func(key string) bool { _, ok := rs.addrs[key]; return ok || rs.apps[key] != nil }
+	listed := func(key string) bool {
+		_, ok := rs.addrs[key]
+		return ok || rs.apps[key] != nil
+	}
 	if listed(name) {
 		return name, true
 	}

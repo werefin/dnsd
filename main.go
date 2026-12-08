@@ -1,7 +1,6 @@
 // Command dnsd is a small DNS server for your own machines
-//
-// It answers the names you list in a hosts-style file (and the reverse,
-// IP --> name), reloads that file as soon as it changes, and forwards every
+// it answers the names you list in a hosts-style file (and the reverse, IP --> name)
+// reloads that file as soon as it changes, and forwards every
 // other question to upstream resolvers
 package main
 
@@ -21,12 +20,12 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	hosts := flag.String("hosts", "/etc/dnsd/hosts", "records file: an IP address followed by its names, one per line")
-	listen := flag.String("listen", ":53", "comma-separated addresses to serve DNS on, over both UDP and TCP")
-	upstream := flag.String("upstream", "1.1.1.1,8.8.8.8", "comma-separated resolvers for all other names; empty disables forwarding")
-	zones := flag.String("zones", "", "comma-separated domains this server owns: unknown names in them get NXDOMAIN instead of being forwarded")
-	allow := flag.String("allow", defaultAllow, "comma-separated networks allowed to query this server")
+	listen := flag.String("listen", ":53", "addresses to serve DNS on, over UDP and TCP")
+	upstream := flag.String("upstream", "1.1.1.1,8.8.8.8", "resolvers for all other names; empty disables forwarding")
+	zones := flag.String("zones", "", "domains you own: unknown names in them get NXDOMAIN, not forwarded")
+	allow := flag.String("allow", defaultAllow, "networks allowed to query")
 	ttl := flag.Uint("ttl", 60, "time-to-live of local answers, in seconds")
-	httpAddr := flag.String("http", "", "this server's IP address and port to serve the web apps of the records file on, such as 10.0.0.2:80; their names resolve to that IP")
+	httpAddr := flag.String("http", "", "this server's IP and port for web apps, such as 10.0.0.2:80")
 	verbose := flag.Bool("log", false, "log every query and web request")
 	check := flag.Bool("check", false, "only validate the records file and the flags, then exit")
 	flag.Parse()
@@ -38,7 +37,8 @@ func main() {
 	if *httpAddr != "" {
 		ap, err := netip.ParseAddrPort(*httpAddr)
 		if err != nil || ap.Addr().IsUnspecified() {
-			log.Fatalf("[ERROR] failed to parse flags: -http %q must be this server's IP address and a port, such as 10.0.0.2:80", *httpAddr)
+			log.Fatalf("[ERROR] failed to parse flags: -http %q must be this server's IP and a port, such as 10.0.0.2:80",
+				*httpAddr)
 		}
 		s.webIP = ap.Addr().Unmap()
 	}
