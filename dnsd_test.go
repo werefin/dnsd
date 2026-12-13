@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -56,7 +58,7 @@ func start(t *testing.T, recs, upstream, zones, allow string, webIP ...netip.Add
 	if err != nil {
 		t.Fatal(err)
 	}
-	go s.serveUDP(pc)
+	go s.serveUDP(pc.(*net.UDPConn))
 	go s.serveTCP(ln)
 	t.Cleanup(func() { pc.Close(); ln.Close() })
 	return s, pc.LocalAddr().String()
@@ -280,12 +282,12 @@ func TestParseErrors(t *testing.T) {
 func TestMalformedQueries(t *testing.T) {
 	s, _ := start(t, testRecords, "", "", defaultAllow)
 	from := netip.MustParseAddr("127.0.0.1")
-	if out := s.handle([]byte{1, 2, 3}, from, true); out != nil {
+	if out := s.handle([]byte{1, 2, 3}, from, from, true); out != nil {
 		t.Error("answered a 3-byte packet")
 	}
 	garbage := append(binary.BigEndian.AppendUint16(nil, 0x1234), make([]byte, 20)...)
 	garbage[5] = 7 // claims 7 questions that aren't there
-	out := s.handle(garbage, from, true)
+	out := s.handle(garbage, from, from, true)
 	var resp dnsmessage.Message
 	if err := resp.Unpack(out); err != nil || resp.RCode != dnsmessage.RCodeFormatError || resp.ID != 0x1234 {
 		t.Errorf("garbage query: got %v %v, want FORMERR with ID 0x1234", resp.RCode, err)
@@ -417,6 +419,9 @@ func TestServerFlags(t *testing.T) {
 			t.Errorf("allowed(%s) = %v, want %v", ip, got, want)
 		}
 	}
+	if d, _ := newServer("", "", defaultAllow, 60, false); !d.allowed(netip.MustParseAddr("fe80::1%eth0")) {
+		t.Error("link-local client refused by default: its address carries a zone")
+	}
 }
 
 func TestNames(t *testing.T) {
@@ -492,12 +497,12 @@ func TestQueryKinds(t *testing.T) {
 	} {
 		req, _ := m.Pack()
 		var resp dnsmessage.Message
-		if err := resp.Unpack(s.handle(req, from, true)); err != nil || resp.RCode != dnsmessage.RCodeNotImplemented {
+		if err := resp.Unpack(s.handle(req, from, from, true)); err != nil || resp.RCode != dnsmessage.RCodeNotImplemented {
 			t.Errorf("opcode %d class %s = %s %v, want NOTIMP", m.OpCode, m.Questions[0].Class, resp.RCode, err)
 		}
 	}
 	reply, _ := (&dnsmessage.Message{Header: dnsmessage.Header{ID: 3, Response: true}, Questions: []dnsmessage.Question{q}}).Pack()
-	if out := s.handle(reply, from, true); out != nil {
+	if out := s.handle(reply, from, from, true); out != nil {
 		t.Error("answered a packet that is itself a response: two servers could loop")
 	}
 }
@@ -599,8 +604,8 @@ func TestQueryLog(t *testing.T) {
 	}
 	s.records.Store(rs)
 	from := netip.MustParseAddr("127.0.0.1")
-	s.handle(query(t, "db.internal.", dnsmessage.TypeA, false), from, true)
-	s.handle(query(t, "nope.internal.", dnsmessage.TypeA, false), from, true)
+	s.handle(query(t, "db.internal.", dnsmessage.TypeA, false), from, from, true)
+	s.handle(query(t, "nope.internal.", dnsmessage.TypeA, false), from, from, true)
 	for _, want := range []string{
 		"[INFO] DNS [REQ] 127.0.0.1 A db.internal. --> Success, 1 answers (local)",
 		"[INFO] DNS [REQ] 127.0.0.1 A nope.internal. --> NameError, 0 answers (local)",
@@ -652,11 +657,8 @@ func (w *syncBuffer) String() string {
 	return w.b.String()
 }
 
-// TestRoundRobinIdleScan plays an idle scan against dnsd: like the zombie host of an idle scan, whose
-// IP ID counter tells an attacker how many packets it sent, a shared counter behind dnsd's answer
-// order would tell any client how many lookups everyone else made; here an attacker probes a
-// multi-address name before and after a victim's lookup, and must not guess better than chance
-// whether the victim looked anything up in between
+// TestRoundRobinIdleScan: a shared counter behind answer order would leak others' lookups, like an
+// idle scan's IP ID; an attacker probing before and after a victim's lookup must not beat chance
 func TestRoundRobinIdleScan(t *testing.T) {
 	recs := testRecords + "10.9.0.1 pool.internal\n10.9.0.2 pool.internal\n10.9.0.3 pool.internal\n"
 	_, addr := start(t, recs, "", "internal", defaultAllow)
@@ -737,12 +739,12 @@ func TestFloodDoesNotDenyOthers(t *testing.T) {
 	req := query(t, "ext.example.", dnsmessage.TypeA, false) // not local: it forwards
 
 	for range perClientForwards { // attacker fills its cap with forwards that stall
-		go s.handle(req, attacker, true)
+		go s.handle(req, attacker, netip.Addr{}, true)
 	}
 	time.Sleep(300 * time.Millisecond) // let them reach the upstream and hold their slots
 
 	start := time.Now() // the attacker's next query is refused at once, not queued behind the stalls
-	rcode := rcodeOf(t, s.handle(req, attacker, true))
+	rcode := rcodeOf(t, s.handle(req, attacker, netip.Addr{}, true))
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("a capped client waited %v, want an immediate refusal", d)
 	}
@@ -751,7 +753,7 @@ func TestFloodDoesNotDenyOthers(t *testing.T) {
 	}
 
 	start = time.Now() // the victim is a different IP: its query is still forwarded (so it stalls upstream)
-	s.handle(req, victim, true)
+	s.handle(req, victim, netip.Addr{}, true)
 	if d := time.Since(start); d < time.Second {
 		t.Errorf("victim query returned in %v without reaching the upstream: the attacker's flood denied it", d)
 	}
@@ -767,9 +769,8 @@ func rcodeOf(t *testing.T, out []byte) dnsmessage.RCode {
 	return m.RCode
 }
 
-// TestUpstream0x20 checks that a reply with the right ID but the wrong question
-// case (an off-path forger who didn't guess the 0x20 case) is rejected, and the
-// real reply, echoing the exact scrambled question, is accepted
+// TestUpstream0x20: a reply with the right ID but wrong question case (a forger who didn't guess
+// the 0x20 case) is rejected, and the real one echoing the scrambled question is accepted
 func TestUpstream0x20(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -808,5 +809,89 @@ func TestUpstream0x20(t *testing.T) {
 	_, addr := start(t, testRecords, pc.LocalAddr().String(), "internal", defaultAllow)
 	if got := values(ask(t, addr, "ext.example.", dnsmessage.TypeA, true, false)); !slices.Equal(got, []string{"192.0.2.1"}) {
 		t.Errorf("answer = %v, want [192.0.2.1]: the wrong-case forgery must be ignored", got)
+	}
+}
+
+// Listening on every address, dnsd replies from the one asked, or the client drops the reply;
+// a server listed once per network answers with that same address
+func TestReplyFromAddressAsked(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs 127.0.0.2, a second loopback address only Linux has by default")
+	}
+	s, err := newServer("", "internal", defaultAllow, 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := parseRecords(strings.NewReader("192.0.2.7 lab.internal\n127.0.0.2 lab.internal\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.records.Store(rs)
+	pc, err := net.ListenPacket("udp", ":0") // every address of this host, like -listen :53
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go s.serveUDP(pc.(*net.UDPConn))
+	addr := fmt.Sprintf("127.0.0.2:%d", pc.LocalAddr().(*net.UDPAddr).Port)
+	if got := values(ask(t, addr, "lab.internal.", dnsmessage.TypeA, true, false)); !slices.Equal(got, []string{"127.0.0.2"}) {
+		t.Errorf("lab.internal asked at 127.0.0.2 = %v, want [127.0.0.2]", got)
+	}
+}
+
+// Once an upstream stops answering, queries go first to one that answers;
+// they don't each wait for the dead one to time out
+func TestUpstreamFailover(t *testing.T) {
+	dead, err := net.ListenPacket("udp", "127.0.0.1:0") // takes queries, never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dead.Close() })
+	var asked atomic.Int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := dead.ReadFrom(buf); err != nil {
+				return
+			}
+			asked.Add(1)
+		}
+	}()
+	_, good := start(t, "192.0.2.1 ext.example\n", "", "", "0.0.0.0/0,::/0")
+	s, _ := start(t, testRecords, dead.LocalAddr().String()+","+good, "internal", defaultAllow)
+	from := netip.MustParseAddr("127.0.0.1")
+	for range 3 {
+		var resp dnsmessage.Message
+		err := resp.Unpack(s.handle(query(t, "ext.example.", dnsmessage.TypeA, false), from, from, true))
+		if err != nil || !slices.Equal(values(resp), []string{"192.0.2.1"}) {
+			t.Fatalf("forwarded answer = %v %v, want [192.0.2.1]", values(resp), err)
+		}
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("dead upstream asked %d times, want once", n)
+	}
+}
+
+// Queries pipelined on one TCP connection are answered as each is ready;
+// a local answer isn't held up behind a slow forward sent before it
+func TestTCPPipelining(t *testing.T) {
+	stall, err := net.Listen("tcp", "127.0.0.1:0") // upstream that takes connections, never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stall.Close() })
+	_, addr := start(t, testRecords, stall.Addr().String(), "internal", defaultAllow)
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	slow, fast := query(t, "ext.example.", dnsmessage.TypeA, false), query(t, "db.internal.", dnsmessage.TypeA, false)
+	binary.BigEndian.PutUint16(fast, 0x1111)
+	writeMsg(c, slow)
+	writeMsg(c, fast)
+	c.SetDeadline(time.Now().Add(time.Second))
+	if out, err := readMsg(c); err != nil || binary.BigEndian.Uint16(out) != 0x1111 {
+		t.Errorf("first reply: %v, want the local answer (ID 0x1111) before the slow forward", err)
 	}
 }

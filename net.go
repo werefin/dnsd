@@ -11,11 +11,13 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
-// perClientForwards caps how many upstream queries one client IP may have in
-// flight at once; a client that stalls this many can't take any more of the
-// pool, so it can't starve everyone else (a forward-table exhaustion DoS)
+// perClientForwards caps upstream queries in flight per client IP, so a client stalling
+// many of them can't starve everyone else (a forward-table exhaustion DoS)
 const perClientForwards = 64
 
 // limiter counts the upstream queries in flight for each client IP
@@ -46,10 +48,15 @@ func (l *limiter) done(ip netip.Addr) {
 	}
 }
 
-func (s *server) serveUDP(pc net.PacketConn) {
-	buf := make([]byte, 65535)
+// serveUDP replies from the address each query was sent to; otherwise a host with several
+// addresses may reply from another of them, and clients drop such replies
+func (s *server) serveUDP(c *net.UDPConn) {
+	// a socket is IPv4, IPv6 or both: one of these may fail
+	ipv4.NewPacketConn(c).SetControlMessage(ipv4.FlagDst, true)
+	ipv6.NewPacketConn(c).SetControlMessage(ipv6.FlagDst, true)
+	buf, oob := make([]byte, 65535), make([]byte, 256)
 	for {
-		n, addr, err := pc.ReadFrom(buf)
+		n, oobn, _, addr, err := c.ReadMsgUDPAddrPort(buf, oob)
 		if errors.Is(err, net.ErrClosed) {
 			return
 		}
@@ -61,15 +68,41 @@ func (s *server) serveUDP(pc net.PacketConn) {
 		default:
 			continue // overloaded: drop it, clients retry
 		}
-		req := slices.Clone(buf[:n])
-		from := addr.(*net.UDPAddr).AddrPort().Addr().Unmap()
+		req, local := slices.Clone(buf[:n]), dstOf(oob[:oobn])
 		go func() {
 			defer func() { <-s.udpSlots }()
-			if out := s.handle(req, from, true); out != nil {
-				pc.WriteTo(out, addr)
+			out := s.handle(req, addr.Addr().Unmap(), local, true)
+			if out == nil {
+				return
+			}
+			if _, _, err := c.WriteMsgUDPAddrPort(out, srcAt(local), addr); err != nil {
+				c.WriteToUDPAddrPort(out, addr) // say, a query sent to a broadcast address
 			}
 		}()
 	}
+}
+
+// dstOf reads the address a packet was sent to from its control messages
+func dstOf(oob []byte) netip.Addr {
+	var ip net.IP
+	if cm := new(ipv4.ControlMessage); cm.Parse(oob) == nil && cm.Dst != nil {
+		ip = cm.Dst
+	} else if cm := new(ipv6.ControlMessage); cm.Parse(oob) == nil && cm.Dst != nil {
+		ip = cm.Dst
+	}
+	a, _ := netip.AddrFromSlice(ip)
+	return a.Unmap()
+}
+
+// srcAt builds the control message that sends a packet from local
+func srcAt(local netip.Addr) []byte {
+	switch {
+	case local.Is4():
+		return (&ipv4.ControlMessage{Src: local.AsSlice()}).Marshal()
+	case local.Is6():
+		return (&ipv6.ControlMessage{Src: local.AsSlice()}).Marshal()
+	}
+	return nil
 }
 
 func (s *server) serveTCP(ln net.Listener) {
@@ -84,45 +117,64 @@ func (s *server) serveTCP(ln net.Listener) {
 		}
 		select {
 		case s.tcpSlots <- struct{}{}:
+			go s.serveConn(c)
 		default:
 			c.Close() // too many open connections
-			continue
 		}
-		go func() {
-			defer func() { c.Close(); <-s.tcpSlots }()
-			from := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-			for {
-				c.SetDeadline(time.Now().Add(10 * time.Second))
-				req, err := readMsg(c)
-				if err != nil {
-					return
-				}
-				out := s.handle(req, from, false)
-				if out == nil || writeMsg(c, out) != nil {
-					return
-				}
-			}
-		}()
 	}
 }
 
-// forward relays the client's query byte for byte (EDNS options and DNSSEC
-// bits included) to the first upstream that answers
+// serveConn answers the queries of one TCP connection; pipelined queries are
+// answered as each is ready, so a slow forward doesn't hold up those behind it
+func (s *server) serveConn(c net.Conn) {
+	var wg sync.WaitGroup
+	var writing sync.Mutex
+	pending := make(chan struct{}, 16) // queries of this connection being answered
+	defer func() { wg.Wait(); c.Close(); <-s.tcpSlots }()
+	from := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	local := c.LocalAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	for {
+		c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		req, err := readMsg(c)
+		if err != nil {
+			return
+		}
+		pending <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-pending }()
+			if out := s.handle(req, from, local, false); out != nil {
+				writing.Lock()
+				defer writing.Unlock()
+				c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				writeMsg(c, out)
+			}
+		})
+	}
+}
+
+// forward relays the client's query byte for byte (EDNS and DNSSEC bits included) to the upstream
+// that answered last, then to the others; a dead upstream costs one timeout, not one per query
 func (s *server) forward(req []byte, udp bool) ([]byte, error) {
 	var err error
-	for _, up := range s.upstream {
+	first := int(s.lastGood.Load())
+	for i := range s.upstream {
+		k := (first + i) % len(s.upstream)
 		var resp []byte
-		if resp, err = exchange(up, req, udp); err == nil {
+		if resp, err = exchange(s.upstream[k], req, udp); err == nil {
+			if k != first {
+				s.lastGood.Store(uint32(k))
+			}
 			return resp, nil
 		}
 	}
 	return nil, err
 }
 
-// exchange sends one query to a DNS server and waits for its answer --> query
-// goes out under a fresh random ID and with its name's letter case randomized
-// (DNS 0x20); a reply is accepted only if it echoes that ID and that exact
-// question, so an off-path attacker must guess all three to forge an answer
+// replyBufs are read buffers big enough for any UDP reply, reused across forwards
+var replyBufs = sync.Pool{New: func() any { return new([65535]byte) }}
+
+// exchange sends one query under a fresh random ID, its name's letter case randomized (DNS 0x20);
+// a reply must echo that ID and exact question, so a forger must guess ID, case and source port
 func exchange(server string, req []byte, udp bool) ([]byte, error) {
 	network := "tcp"
 	if udp {
@@ -147,15 +199,16 @@ func exchange(server string, req []byte, udp bool) ([]byte, error) {
 		return nil, err
 	}
 
+	buf := replyBufs.Get().(*[65535]byte)
+	defer replyBufs.Put(buf)
 	for {
 		var resp []byte
 		if udp {
-			buf := make([]byte, 65535)
-			n, err := c.Read(buf)
+			n, err := c.Read(buf[:])
 			if err != nil {
 				return nil, err
 			}
-			resp = buf[:n]
+			resp = slices.Clone(buf[:n])
 		} else if resp, err = readMsg(c); err != nil {
 			return nil, err
 		}
@@ -167,9 +220,8 @@ func exchange(server string, req []byte, udp bool) ([]byte, error) {
 	}
 }
 
-// scramble randomizes the letter case of the question name in q (DNS 0x20
-// encoding) and returns the index just past the question (name, type, class);
-// on a query the name has no compression, so a plain label walk reaches the end
+// scramble randomizes the letter case of q's question name (DNS 0x20) and returns the index just
+// past the question; a query's name is never compressed, so a plain label walk finds its end
 func scramble(q []byte) int {
 	i := 12
 	for i < len(q) && q[i] != 0 {

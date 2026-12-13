@@ -22,6 +22,7 @@ type server struct {
 	records  atomic.Pointer[records]
 	webIP    netip.Addr     // what web app names resolve to: this server, where -http listens
 	upstream []string       // host:port of resolvers for every other name
+	lastGood atomic.Uint32  // index of the upstream that answered last
 	zones    []string       // domains we own, as FQDNs, longest first
 	allow    []netip.Prefix // who may query us at all
 	ttl      uint32
@@ -81,8 +82,9 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	return netip.ParsePrefix(s)
 }
 
-// handle answers one query and returns the wire-format response, or nil to stay silent
-func (s *server) handle(req []byte, from netip.Addr, udp bool) []byte {
+// handle answers one query, which arrived at local, and returns the wire-format
+// response, or nil to stay silent
+func (s *server) handle(req []byte, from, local netip.Addr, udp bool) []byte {
 	if len(req) < 12 || req[2]&0x80 != 0 {
 		return nil // too short to answer, or a response someone sent us: ignore
 	}
@@ -107,7 +109,7 @@ func (s *server) handle(req []byte, from netip.Addr, udp bool) []byte {
 	}
 	source := "local"
 
-	answers, known := s.answer(q, name, from)
+	answers, known := s.answer(q, name, local)
 	switch {
 	case !s.allowed(from):
 		resp.RCode, source = dnsmessage.RCodeRefused, "not allowed"
@@ -172,7 +174,7 @@ func pack(resp *dnsmessage.Message, req dnsmessage.Message, udp bool) ([]byte, e
 
 // answer looks a name up in the records; known reports whether the name
 // exists here at all: it can exist without records of the asked type
-func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rrs []dnsmessage.Resource, known bool) {
+func (s *server) answer(q dnsmessage.Question, name string, local netip.Addr) (rrs []dnsmessage.Resource, known bool) {
 	rs := s.records.Load()
 	hdr := dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: s.ttl}
 
@@ -187,9 +189,8 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 
 	key, ok := rs.find(name)
 	if !ok {
-		// Inside our zones, the zone itself and the parents of listed names exist
-		// even without records of their own; saying NXDOMAIN there would make
-		// resolvers believe nothing below them exists either (RFC 8020)
+		// inside our zones, zone itself and parents of listed names exist without records of their own;
+		// NXDOMAIN there would make resolvers believe nothing below them exists either (RFC 8020)
 		zone := s.zoneOf(name)
 		return nil, zone != "" && (name == zone || rs.parent[name])
 	}
@@ -198,14 +199,15 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 		addrs = []netip.Addr{s.webIP} // web apps are reached through dnsd's own web proxy
 	}
 	if len(addrs) > 1 {
-		addrs = onClientNetwork(addrs, from)
+		addrs = onClientNetwork(addrs, local)
 	}
 
 	// Start at a random address: spreads the load like round-robin, but unlike a shared
 	// counter it tells no client anything about other clients' lookups (an idle scan)
 	start := rand.IntN(len(addrs))
-	for _, a := range slices.Concat(addrs[start:], addrs[:start]) {
-		switch {
+	rrs = make([]dnsmessage.Resource, 0, len(addrs)) // a Resource is about 300 bytes: no regrowing
+	for i := range addrs {
+		switch a := addrs[(start+i)%len(addrs)]; {
 		case a.Is4() && (q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeALL):
 			rrs = append(rrs, dnsmessage.Resource{Header: hdr, Body: &dnsmessage.AResource{A: a.As4()}})
 		case a.Is6() && (q.Type == dnsmessage.TypeAAAA || q.Type == dnsmessage.TypeALL):
@@ -215,32 +217,19 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 	return rrs, true
 }
 
-// onClientNetwork handles this server listed once per network (LAN, VPN):
-// it keeps only the address the client reaches us on, the one it can use;
-// addresses of the other IP family stay
-func onClientNetwork(addrs []netip.Addr, client netip.Addr) []netip.Addr {
-	own := facing(client)
-	if !slices.Contains(addrs, own) {
+// onClientNetwork handles this server listed once per network (LAN, VPN): it keeps only local, the
+// address the client reached us on, so one it can use; addresses of the other IP family stay
+func onClientNetwork(addrs []netip.Addr, local netip.Addr) []netip.Addr {
+	if !slices.Contains(addrs, local) {
 		return addrs // not this server's own addresses: give them all
 	}
 	var kept []netip.Addr
 	for _, a := range addrs {
-		if a == own || a.Is4() != own.Is4() {
+		if a == local || a.Is4() != local.Is4() {
 			kept = append(kept, a)
 		}
 	}
 	return kept
-}
-
-// facing returns this server's own address on the way to client: source
-// address the kernel picks to reach it; nothing is sent
-func facing(client netip.Addr) netip.Addr {
-	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 53)))
-	if err != nil {
-		return netip.Addr{}
-	}
-	defer c.Close()
-	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
 }
 
 func (s *server) zoneOf(name string) string {
@@ -253,6 +242,7 @@ func (s *server) zoneOf(name string) string {
 }
 
 func (s *server) allowed(ip netip.Addr) bool {
+	ip = ip.WithZone("") // a link-local client carries one, and prefixes never match a zoned address
 	for _, p := range s.allow {
 		if p.Contains(ip) {
 			return true

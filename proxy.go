@@ -11,14 +11,21 @@ import (
 	"time"
 )
 
+// toApps keeps up to 64 idle connections per app, not http.DefaultTransport's 2,
+// and never sends requests through an HTTP_PROXY set in the environment
+var toApps = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy, t.MaxIdleConnsPerHost = nil, 64
+	return t
+}()
+
 func (s *server) serveWeb(ln net.Listener) error {
 	web := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	return web.Serve(ln)
 }
 
-// ServeHTTP passes each browser request on to the web app its name belongs to
-// a request for http://shop.internal/cart goes to http://127.0.0.1:8081/cart
-// when the records file says "http://127.0.0.1:8081 shop.internal"
+// ServeHTTP passes each browser request on to its web app: with "http://127.0.0.1:8081 shop.internal"
+// in the records file, http://shop.internal/cart goes to http://127.0.0.1:8081/cart
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	from, _ := netip.ParseAddrPort(r.RemoteAddr)
 	if !s.allowed(from.Addr().Unmap()) {
@@ -44,6 +51,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[INFO] WEB [REQ] %s %s %s%s --> %s", from.Addr(), r.Method, host, r.URL.Path, target)
 	}
 	proxy := &httputil.ReverseProxy{
+		Transport: toApps,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = pr.In.Host // apps build their links and redirects from the name the browser used

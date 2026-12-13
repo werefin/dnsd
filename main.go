@@ -1,6 +1,5 @@
-// Command dnsd is a small DNS server for your own machines
-// it answers the names you list in a hosts-style file (and reverse, IP --> name)
-// reloads that file as soon as it changes, and forwards every other question to upstream resolvers
+// Command dnsd is a small DNS server for your own machines: it answers names listed in a hosts-style
+// file and their reverse lookups, reloads that file when it changes, and forwards other names upstream
 package main
 
 import (
@@ -57,7 +56,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("[ERROR] failed to listen: %v", err)
 		}
-		go s.serveUDP(pc)
+		go s.serveUDP(pc.(*net.UDPConn))
 		go s.serveTCP(ln)
 	}
 	forwarding := strings.Join(s.upstream, ", ")
