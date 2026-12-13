@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -207,11 +208,12 @@ func TestTruncationAndTCP(t *testing.T) {
 	if resp := ask(t, addr, "big.internal.", dnsmessage.TypeA, false, false); len(resp.Answers) != 60 {
 		t.Errorf("60 answers over TCP: got %d", len(resp.Answers))
 	}
-	first := func() dnsmessage.ResourceBody {
-		return ask(t, addr, "big.internal.", dnsmessage.TypeA, false, false).Answers[0].Body
+	firsts := map[string]bool{}
+	for range 10 {
+		firsts[ask(t, addr, "big.internal.", dnsmessage.TypeA, false, false).Answers[0].Body.GoString()] = true
 	}
-	if a, b := first().GoString(), first().GoString(); a == b {
-		t.Errorf("answers not rotated between queries: both start with %s", a)
+	if len(firsts) < 2 {
+		t.Error("answers not spread: 10 queries all started with the same address")
 	}
 }
 
@@ -648,4 +650,163 @@ func (w *syncBuffer) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.b.String()
+}
+
+// TestRoundRobinIdleScan plays an idle scan against dnsd: like the zombie host of an idle scan, whose
+// IP ID counter tells an attacker how many packets it sent, a shared counter behind dnsd's answer
+// order would tell any client how many lookups everyone else made; here an attacker probes a
+// multi-address name before and after a victim's lookup, and must not guess better than chance
+// whether the victim looked anything up in between
+func TestRoundRobinIdleScan(t *testing.T) {
+	recs := testRecords + "10.9.0.1 pool.internal\n10.9.0.2 pool.internal\n10.9.0.3 pool.internal\n"
+	_, addr := start(t, recs, "", "internal", defaultAllow)
+	probe := func() byte { // which of pool.internal's 3 addresses comes first
+		resp := ask(t, addr, "pool.internal.", dnsmessage.TypeA, true, false)
+		return resp.Answers[0].Body.(*dnsmessage.AResource).A[3]
+	}
+	const trials = 300
+	right := 0
+	for range trials {
+		before := probe()
+		victim := rand.IntN(2) == 1
+		if victim {
+			ask(t, addr, "db.internal.", dnsmessage.TypeA, true, false) // someone else's lookup, another name
+		}
+		after := probe()
+		guess := after != before%3+1 // order moved more than the attacker's own probe explains
+		if guess == victim {
+			right++
+		}
+	}
+	t.Logf("attacker guessed right %d of %d times (chance: about half)", right, trials)
+	if right > trials*7/10 {
+		t.Errorf("attacker spotted other clients' lookups %d%% of the time through dnsd's answer order, want no better than chance",
+			right*100/trials)
+	}
+}
+
+// TestForwardLimiterPerClient checks the cap counts per IP and frees on done
+func TestForwardLimiterPerClient(t *testing.T) {
+	l := newLimiter()
+	a, b := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")
+	for i := range perClientForwards {
+		if !l.take(a) {
+			t.Fatalf("take %d of %d refused", i+1, perClientForwards)
+		}
+	}
+	if l.take(a) {
+		t.Error("took more than the per-client cap")
+	}
+	if !l.take(b) {
+		t.Error("a different client was blocked by the first client's forwards")
+	}
+	l.done(a)
+	if !l.take(a) {
+		t.Error("a freed slot was not reusable")
+	}
+}
+
+// TestFloodDoesNotDenyOthers is the forward-table exhaustion DoS: one client stalls
+// many queries upstream, and must not stop another client's query being forwarded
+func TestFloodDoesNotDenyOthers(t *testing.T) {
+	stall, err := net.ListenPacket("udp", "127.0.0.1:0") // an upstream that never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stall.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := stall.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	s, err := newServer(stall.LocalAddr().String(), "internal", defaultAllow, 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := parseRecords(strings.NewReader(testRecords))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.records.Store(rs)
+
+	attacker, victim := netip.MustParseAddr("10.0.0.123"), netip.MustParseAddr("10.0.0.200")
+	req := query(t, "ext.example.", dnsmessage.TypeA, false) // not local: it forwards
+
+	for range perClientForwards { // attacker fills its cap with forwards that stall
+		go s.handle(req, attacker, true)
+	}
+	time.Sleep(300 * time.Millisecond) // let them reach the upstream and hold their slots
+
+	start := time.Now() // the attacker's next query is refused at once, not queued behind the stalls
+	rcode := rcodeOf(t, s.handle(req, attacker, true))
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("a capped client waited %v, want an immediate refusal", d)
+	}
+	if rcode != dnsmessage.RCodeServerFailure {
+		t.Errorf("a query over the cap got %s, want SERVFAIL", rcode)
+	}
+
+	start = time.Now() // the victim is a different IP: its query is still forwarded (so it stalls upstream)
+	s.handle(req, victim, true)
+	if d := time.Since(start); d < time.Second {
+		t.Errorf("victim query returned in %v without reaching the upstream: the attacker's flood denied it", d)
+	}
+}
+
+// rcodeOf unpacks a response and returns its code
+func rcodeOf(t *testing.T, out []byte) dnsmessage.RCode {
+	t.Helper()
+	var m dnsmessage.Message
+	if err := m.Unpack(out); err != nil {
+		t.Fatal(err)
+	}
+	return m.RCode
+}
+
+// TestUpstream0x20 checks that a reply with the right ID but the wrong question
+// case (an off-path forger who didn't guess the 0x20 case) is rejected, and the
+// real reply, echoing the exact scrambled question, is accepted
+func TestUpstream0x20(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		n, client, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		got := append([]byte(nil), buf[:n]...)
+		end := 12
+		for end < len(got) && got[end] != 0 {
+			end += int(got[end]) + 1
+		}
+		end += 5 // null + type + class
+		reply := func(flipCase bool, ip byte) []byte {
+			m := append([]byte(nil), got[:end]...)
+			if flipCase {
+				for i := 12; i < end-5; i++ {
+					if c := m[i] | 0x20; c >= 'a' && c <= 'z' {
+						m[i] ^= 0x20 // wrong case: differs from what dnsd sent
+					}
+				}
+			}
+			m[2] |= 0x80                                                           // response bit
+			binary.BigEndian.PutUint16(m[6:], 1)                                   // ancount = 1
+			rr := []byte{0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, ip} // A record
+			return append(m, rr...)
+		}
+		pc.WriteTo(reply(true, 66), client) // forgery: right ID, wrong 0x20 case
+		pc.WriteTo(reply(false, 1), client) // real: exact question echoed back
+	}()
+	_, addr := start(t, testRecords, pc.LocalAddr().String(), "internal", defaultAllow)
+	if got := values(ask(t, addr, "ext.example.", dnsmessage.TypeA, true, false)); !slices.Equal(got, []string{"192.0.2.1"}) {
+		t.Errorf("answer = %v, want [192.0.2.1]: the wrong-case forgery must be ignored", got)
+	}
 }

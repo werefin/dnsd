@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -25,7 +26,7 @@ type server struct {
 	allow    []netip.Prefix // who may query us at all
 	ttl      uint32
 	verbose  bool
-	turn     atomic.Uint32 // rotates multi-address answers (round-robin)
+	forwards *limiter      // caps upstream queries in flight per client
 	udpSlots chan struct{} // bounds concurrent UDP queries
 	tcpSlots chan struct{} // bounds open TCP connections
 }
@@ -34,6 +35,7 @@ func newServer(upstream, zones, allow string, ttl uint32, verbose bool) (*server
 	s := &server{
 		ttl:      ttl,
 		verbose:  verbose,
+		forwards: newLimiter(),
 		udpSlots: make(chan struct{}, 4096),
 		tcpSlots: make(chan struct{}, 512),
 	}
@@ -125,8 +127,13 @@ func (s *server) handle(req []byte, from netip.Addr, udp bool) []byte {
 		resp.Authorities = []dnsmessage.Resource{s.soa(zone)}
 	case len(s.upstream) == 0:
 		resp.RCode, source = dnsmessage.RCodeRefused, "not ours"
+	case !s.forwards.take(from):
+		// This client already has perClientForwards queries waiting upstream; refuse
+		// more so its stalls can't use up the pool and deny service to everyone else
+		resp.RCode, source = dnsmessage.RCodeServerFailure, "too many queries in flight from this client"
 	default:
 		out, err := s.forward(req, udp)
+		s.forwards.done(from)
 		if err == nil {
 			s.logQuery(from, q, dnsmessage.RCode(out[3]&0x0f), binary.BigEndian.Uint16(out[6:]), "forwarded")
 			return out
@@ -194,7 +201,9 @@ func (s *server) answer(q dnsmessage.Question, name string, from netip.Addr) (rr
 		addrs = onClientNetwork(addrs, from)
 	}
 
-	start := int(s.turn.Add(1)) % len(addrs) // round-robin: start at a different address each time
+	// Start at a random address: spreads the load like round-robin, but unlike a shared
+	// counter it tells no client anything about other clients' lookups (an idle scan)
+	start := rand.IntN(len(addrs))
 	for _, a := range slices.Concat(addrs[start:], addrs[:start]) {
 		switch {
 		case a.Is4() && (q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeALL):
